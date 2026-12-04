@@ -155,7 +155,10 @@ def game_features(game, drift):
     # guarantees favorites <= visits, so a ratio above the observed
     # max cannot occur in a legal input; capping here stops an
     # out-of-distribution ratio from dominating the logit at the
-    # z ~= 31 scale it would otherwise reach.
+    # z ~= 31 scale it would otherwise reach. The cap also bounds
+    # the fav term's own z-score: (0.202 - 0.052) / 0.030 ~= 5.0,
+    # so an out-of-distribution fav ratio enters at z ~= 5 at most
+    # instead of the z ~= 31 an uncapped ratio of 1.0 would give.
     fav = game["favorites"] / max(1.0, float(visits))
     if fav < 0.0:
         fav = 0.0
