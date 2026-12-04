@@ -45,7 +45,41 @@ directory, then run `python3 main.py`.
    it never turns the whole case into an empty list. An unparsable case
    file still yields `{"ranked": []}` and the other cases are processed.
 
-## Validation (honest numbers — R4 rebuild, measured 2026-12-04)
+## R4b fixes (measured 2026-12-04)
+
+- **S-1 — favorites share clamped to [0, 1].** `fav = favorites / visits`
+  is now clamped after the division. An out-of-range ratio used to inject
+  a z-score over 100 and force the probability to ~1. The clamp cuts that
+  z-score to 31.6, but a clamped value of 1.0 still dominates: in the
+  adversarial repro (flat game, favorites 5000 on 1400 visits) the
+  probability only falls from 1.0000 to 0.9999, so the game still ranks
+  first and the healthy game is still not picked — the same output as
+  before the fix. A diagnostic check (not shipped) shows a bound at the
+  practice maximum 0.202 would drop that game to p ≈ 0.37. On the
+  practice set fav never exceeds 0.202, so the clamp changes nothing
+  there: checker and LOSO scores below are identical to the pre-fix run.
+- **S-2 — final dedup.** The ranked list is deduplicated in order and
+  then truncated to 10, matching the "unique ids" guarantee. The R5 repro
+  (two games sharing one id, both high probability, length ≥ 2) used to
+  emit the id twice; it now emits 9 unique ids. Checker and LOSO scores
+  unchanged.
+- **S-3 — expected-score collapse at large mhat.** Three parts: the
+  Poisson-binomial truncation raised from 40 to 120; the truncated
+  distribution is renormalised so E[1/denominator] is taken under a
+  proper distribution; and an all-zero guard — if all 11 length scores
+  are exactly 0.0 while some eligible game has p > 0, the top
+  min(10, eligible) games by probability are returned instead of an empty
+  list. Unit probes against an untruncated reference (MAX_DIST = 400):
+  at mhat ≈ 49, E10 rises from 0.489 to 0.9000 (reference 0.9000,
+  difference 0.0000); at mhat ≈ 69, E10 rises from 0.0004 to 0.9000
+  (reference 0.9000); at mhat ≈ 109 the difference is also 0.0000. A
+  1000-game synthetic snapshot (mhat ≈ 754.5) used to return an empty
+  list; it now returns 10 picks in 0.43 s (all 11 scores are exactly 0.0
+  there, so the guard is what fires). Practice mhat tops out at 17.2,
+  the guard never triggers on the practice set, and checker/LOSO scores
+  are unchanged.
+
+## Validation (honest numbers — R4b rebuild, measured 2026-12-04)
 
 - **Dev phase, official kit checker, 13 public examples: 92/100.**
   The brief's example scores 1.0000 with exactly `["g114"]`; 11 of the 12
@@ -57,13 +91,13 @@ directory, then run `python3 main.py`.
 - **Leave-one-snapshot-out, 12 practice snapshots, ship threshold
   ed < 0.0: mean 0.6525, 11/12 pass** at the 0.4 bar (p01 0.00, p02 0.64,
   p03 0.59, p04 0.46, p05 0.44, p06 0.57, p07 0.54, p08 0.94, p09 0.66,
-  p10–p12 1.00). Identical to the old-threshold (ed < 0.02) result: no
-  practice week has ed in [0, 0.02), so the ship threshold changes
-  nothing on the practice set — it only lowers the risk of gating a
-  breakout week whose drift sits near zero.
+  p10–p12 1.00). Length selection in this run calls the shipped
+  `main.py` expected-score and week-gate code; per-fold fits come from
+  the analysis scripts.
 - **Determinism and timing:** two runs over every example write
-  byte-identical output (13/13); each case runs in 0.06–0.20 s (cap: 2 s);
-  nothing is printed to stdout.
+  byte-identical output (13/13); each case runs in 0.17–0.37 s (cap: 2 s);
+  a 340-game snapshot takes 0.40 s and a 1000-game stress snapshot
+  0.43 s; nothing is printed to stdout.
 - **Edge inputs (all pass, no crash, two runs identical):** empty games
   list → `[]`; all games ≥25,000 visits → `[]`; single game → ranked;
   14 all-zero days → `[]`; a game missing `favorites` is skipped while a
@@ -76,3 +110,5 @@ directory, then run `python3 main.py`.
   and the rules say so. The week gate's margins are thin (fast-grower
   count 7 vs 10, established drift −3.7% vs +2.5% across the practice
   weeks); a hidden week falling inside those bands could be misjudged.
+  S-1 as shipped bounds the favorites-share damage but does not dethrone
+  an out-of-range game on its own (see above).

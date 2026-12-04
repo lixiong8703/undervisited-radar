@@ -1,242 +1,298 @@
-"""Undervisited Radar — rank the next Roblox breakout.
+# Undervisited Radar: rank the next Roblox breakout.
+#
+# Reads one JSON snapshot per *.in file from $MAKEFUN_INPUT_DIR
+# (default /input) and writes {"ranked": [...]} per *.out file to
+# $MAKEFUN_OUTPUT_DIR (default /output). File IO only; nothing is
+# read from stdin and nothing is written to stdout.
+#
+# Method (fitted on the 12 practice snapshots, see README):
+#   1. Clean single-day spikes out of each game's daily series.
+#   2. Score every eligible game (visits < 25000) with a 10-feature
+#      logistic model for "reaches 100k visits within 30 days".
+#   3. A week-level gate outputs an empty list when the week looks
+#      breakout-free (few fast growers and established games
+#      shrinking), which is the only way to score on a no-breakout
+#      week.
+#   4. The list length is chosen by exact expected score: the
+#      non-pick breakout count follows a Poisson-binomial law and
+#      every pick subset is enumerated, so short lists win on quiet
+#      weeks and full 10-pick lists win on viral weeks.
+#
+# Deterministic: pure standard library, no clock, no network, no
+# hash-order dependence (ties break by game id).
+"""Undervisited Radar -- rank the next Roblox breakout.
 
-Reads every snapshot in $MAKEFUN_INPUT_DIR (<id>.in) and writes
-$MAKEFUN_OUTPUT_DIR/<id>.out as {"ranked": [...]}: at most ten game ids
-with under 25,000 total visits, likeliest to pass 100,000 visits within
-30 days of the snapshot, best first.
-
-How it forecasts (fitted on the kit's 12 practice snapshots):
-  1. Spike-clean each game's daily visits, so a one-day spike cannot
-     masquerade as sustained growth, while a smooth steep rise survives.
-  2. Score every eligible game with a ten-feature logistic model.
-  3. Answer with the empty list when the week looks breakout-free:
-     almost no eligible game is growing fast and the established games
-     are shrinking.
-  4. Choose the list length 0..10 that maximises the exact expected
-     checker score under an independent-breakout model (exact
-     Poisson-binomial distribution over the non-picks, exact enumeration
-     over subsets of the picks).
-
-Standard library only. No randomness, no clock, nothing printed.
+Usage: set MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR and run
+`python3 main.py`. One *.in file in, one *.out file out.
 """
 
 import json
 import math
 import os
-import sys
 
-# --- fitted logistic model: kind B, trained on all 12 practice snapshots ---
+# --- fitted logistic model (full fit on the 12 practice snapshots) ---
 # Feature order:
 #   log10(last3), slope, fav, log(sess), log10(need), log10(age+1),
 #   platform drift, log10(last3/need), log10(last3)*slope, log10(last7)
-_MODEL_W = [0.785, -0.432, 0.380, 0.583, 0.304,
+_WEIGHTS = [0.785, -0.432, 0.380, 0.583, 0.304,
             0.186, 0.597, 0.757, 1.050, 0.514]
-_MODEL_B = -5.735
-_MODEL_MU = [2.005, 0.016, 0.052, 2.460, 3.494,
-             1.586, 0.236, -1.490, 0.040, 2.004]
-_MODEL_SD = [0.659, 0.066, 0.030, 0.620, 0.031,
-             0.643, 0.212, 0.671, 0.157, 0.656]
+_INTERCEPT = -5.735
+_MEANS = [2.005, 0.016, 0.052, 2.460, 3.494,
+          1.586, 0.236, -1.490, 0.040, 2.004]
+_SCALES = [0.659, 0.066, 0.030, 0.620, 0.031,
+           0.643, 0.212, 0.671, 0.157, 0.656]
 
-MAX_PICKS = 10
-VISIT_CAP = 25000          # only games below this many visits may be picked
-BREAKOUT_TARGET = 100000   # visits a breakout reaches within 30 days
-GATE_MIN_GAMES = 50        # week gate only applies to full-size snapshots
-GATE_MAX_FAST = 8          # at most this many fast growers before the gate opens
-MAX_DIST = 40              # Poisson-binomial distribution truncation
-SCALE_CAP = 20.0           # cap on the non-pick probability rescale
-PROB_CAP = 0.95            # cap on any rescaled non-pick probability
-
-
-def _middle(values):
-    """Upper median of a non-empty list of numbers."""
-    ordered = sorted(values)
-    return ordered[len(ordered) // 2]
+_ELIGIBLE_VISITS = 25000
+_BREAKOUT_TARGET = 100000
+_MAX_PICKS = 10
+# S-3(a): Poisson-binomial truncation raised from 40 to 120.
+_MAX_DIST = 120
+_SCALE_CAP = 20.0
+_PROB_CAP = 0.95
 
 
-def _clean_spikes(days):
-    """Drop one-day spikes from a daily-visits series.
+def _is_number(value):
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value))
 
-    A day counts as a spike when it is above 3x the median positive day
-    and above 500, and also above 2.5x the median of up to the three most
-    recent kept days (or when there is no kept day yet). Spiked days are
-    zeroed and do not enter the reference window; a smooth climb never
-    trips the second test, so its late days survive.
+
+def parse_game(raw):
+    """Validate one raw game dict; return a cleaned record or None.
+
+    A game is dropped (not scored, not counted for drifts) when any
+    field the model needs is missing or malformed: non-string id,
+    non-numeric visits/favorites/session/age, or a daily series that
+    is not a list of 7..14 finite numbers. A bool is not a number
+    here. Negative daily values are allowed through and treated as
+    zero-or-less by the feature code, as the kit never produces them.
     """
-    positives = [v for v in days if v > 0]
-    if not positives:
-        return list(days)
-    med = _middle(positives)
-    cleaned = list(days)
-    kept_idx = []
-    for i, v in enumerate(days):
-        if v > 0 and med > 0 and v > 3 * med and v > 500:
-            refs = [cleaned[j] for j in kept_idx[-3:]]
-            ref = _middle(refs) if refs else 0
-            if ref == 0 or v > 2.5 * ref:
-                cleaned[i] = 0
+    try:
+        if not isinstance(raw, dict):
+            return None
+        gid = raw.get("id")
+        if not isinstance(gid, str) or gid == "":
+            return None
+        visits = raw.get("visits")
+        if not _is_number(visits) or visits < 0:
+            return None
+        favorites = raw.get("favorites")
+        if not _is_number(favorites):
+            return None
+        sess = raw.get("avg_session_min")
+        if not _is_number(sess):
+            return None
+        age = raw.get("days_since_release")
+        if not _is_number(age):
+            return None
+        daily = raw.get("daily_visits")
+        if not isinstance(daily, list):
+            return None
+        if len(daily) < 7 or len(daily) > 14:
+            return None
+        for value in daily:
+            if not _is_number(value):
+                return None
+        return {"id": gid, "visits": visits, "favorites": favorites,
+                "sess": sess, "age": age, "daily": list(daily)}
+    except Exception:
+        return None
+
+
+def remove_spikes(daily):
+    """clean2: drop single-day spikes, keep smooth steep climbs.
+
+    A day is a spike when it is over 3x the median positive day and
+    over 500, and also over 2.5x the median of at most the 3 most
+    recent kept days (or when there is no earlier kept day at all).
+    A day climbing ~1.3x per day never trips the local rule, so the
+    last days of a steep climb are never deleted.
+    """
+    positive = sorted(v for v in daily if v > 0)
+    if not positive:
+        return list(daily)
+    median = positive[len(positive) // 2]
+    cleaned = list(daily)
+    kept = []
+    for idx, value in enumerate(daily):
+        if value > 0 and median > 0 and value > 3 * median and value > 500:
+            refs = [cleaned[j] for j in kept[-3:]]
+            ref = sorted(refs)[len(refs) // 2] if refs else 0
+            if ref == 0 or value > 2.5 * ref:
+                cleaned[idx] = 0
                 continue
-        kept_idx.append(i)
+        kept.append(idx)
     return cleaned
 
 
-def _slope_of(nonzero):
-    """Least-squares slope of log(visits) against day index, clamped."""
-    if len(nonzero) < 3:
-        return 0.0
-    n = len(nonzero)
-    mean_x = sum(i for i, _ in nonzero) / n
-    mean_y = sum(math.log(v) for _, v in nonzero) / n
-    denom = sum((i - mean_x) ** 2 for i, _ in nonzero)
-    if denom == 0:
-        return 0.0
-    raw = sum((i - mean_x) * (math.log(v) - mean_y) for i, v in nonzero) / denom
-    return max(-0.05, min(raw, 0.40))
-
-
-def _game_numbers(game):
-    """Per-game level/slope features from its cleaned daily series."""
-    cleaned = _clean_spikes(game["daily_visits"])
-    nonzero = [(i, v) for i, v in enumerate(cleaned) if v > 0]
+def game_features(game, drift):
+    """Level, slope and quality features for one parsed game."""
+    daily = remove_spikes(game["daily"])
+    nonzero = [(i, v) for i, v in enumerate(daily) if v > 0]
     tail3 = [v for _, v in nonzero[-3:]]
     last3 = sum(tail3) / len(tail3) if tail3 else 0.0
     tail7 = [v for _, v in nonzero[-7:]]
     last7 = sum(tail7) / max(1, min(7, len(nonzero)))
-    slope = _slope_of(nonzero)
+    slope = 0.0
+    if len(nonzero) >= 3:
+        xs = [float(i) for i, _ in nonzero]
+        ys = [math.log(v) for _, v in nonzero]
+        mean_x = sum(xs) / len(xs)
+        mean_y = sum(ys) / len(ys)
+        denom = sum((x - mean_x) ** 2 for x in xs)
+        if denom > 0.0:
+            slope = (sum((x - mean_x) * (y - mean_y)
+                         for x, y in zip(xs, ys)) / denom)
+    if slope < -0.05:
+        slope = -0.05
+    elif slope > 0.40:
+        slope = 0.40
     visits = game["visits"]
-    fav = game["favorites"] / max(1, visits)
-    need = (BREAKOUT_TARGET - visits) / 30.0
-    return {
-        "last3": last3,
-        "last7": last7,
-        "slope": slope,
-        "fav": fav,
-        "sess": game["avg_session_min"],
-        "need": need,
-        "age": game["days_since_release"],
-    }
+    # S-1: favorites share is a share, so it lives in [0, 1].
+    # An out-of-range ratio (favorites above visits) used to inject
+    # a z-score over 100 and force the probability to ~1.
+    fav = game["favorites"] / max(1.0, float(visits))
+    if fav < 0.0:
+        fav = 0.0
+    elif fav > 1.0:
+        fav = 1.0
+    need = (_BREAKOUT_TARGET - visits) / 30.0
+    return {"last3": last3, "last7": last7, "slope": slope,
+            "fav": fav, "sess": game["sess"], "need": need,
+            "age": game["age"], "drift": drift}
 
 
-def _breakout_prob(feat, drift):
-    """Logistic breakout probability for one game's feature dict."""
-    last3 = max(feat["last3"], 1.0)
-    last7 = max(feat["last7"], 1.0)
-    need = max(feat["need"], 1.0)
-    x = [
-        math.log10(last3),
-        feat["slope"],
-        feat["fav"],
-        math.log(max(feat["sess"], 0.1)),
-        math.log10(need),
-        math.log10(feat["age"] + 1),
-        drift,
-        math.log10(last3 / need),
-        math.log10(last3) * feat["slope"],
-        math.log10(last7),
-    ]
-    z = _MODEL_B
-    for xi, mu, sd, w in zip(x, _MODEL_MU, _MODEL_SD, _MODEL_W):
-        z += ((xi - mu) / sd) * w
-    z = max(-30.0, min(30.0, z))
-    return 1.0 / (1.0 + math.exp(-z))
+def breakout_probability(feat):
+    """Logistic breakout probability from the feature dict."""
+    last3 = feat["last3"]
+    last7 = feat["last7"]
+    slope = feat["slope"]
+    need = feat["need"]
+    log_last3 = math.log10(last3) if last3 > 1.0 else 0.0
+    log_last7 = math.log10(last7) if last7 > 1.0 else 0.0
+    log_need = math.log10(need) if need > 1.0 else 0.0
+    log_sess = math.log(feat["sess"]) if feat["sess"] > 0.1 else math.log(0.1)
+    log_age = math.log10(feat["age"] + 1.0) if feat["age"] + 1.0 > 1.0 else 0.0
+    raw = [log_last3, slope, feat["fav"], log_sess, log_need,
+           log_age, feat["drift"],
+           math.log10(last3 / need) if last3 > 1.0 and need > 1.0
+           else (log_last3 - log_need),
+           log_last3 * slope, log_last7]
+    total = _INTERCEPT
+    for weight, value, mean, scale in zip(_WEIGHTS, raw, _MEANS, _SCALES):
+        total += weight * (value - mean) / scale
+    if total > 30.0:
+        total = 30.0
+    elif total < -30.0:
+        total = -30.0
+    return 1.0 / (1.0 + math.exp(-total))
 
 
-def _drifts(games):
-    """Platform drift and established-games drift over the 14 days.
+def snapshot_drifts(games):
+    """Platform drift pd and established-games drift ed.
 
-    Both are (last-7-days sum - first-7-days sum) / first-7-days sum.
-    When any game's series is shorter than 14 days there is no clean
-    7-vs-7 split, so both drifts are 0.0.
+    pd: total daily visits of all games, last 7 days vs first 7.
+    ed: the same over games with visits >= 25000 only.
+    Both are 0.0 when the snapshot has no 14-day series (the
+    sponsor's 2-game example uses 7-day series) or no established
+    games.
     """
-    if not games or any(len(g["daily_visits"]) != 14 for g in games):
+    if any(len(g["daily"]) < 14 for g in games):
         return 0.0, 0.0
+    totals = [sum(g["daily"][d] for g in games) for d in range(14)]
+    first = sum(totals[:7])
+    plat = (sum(totals[7:]) - first) / max(1, first)
+    big = [g for g in games if g["visits"] >= _ELIGIBLE_VISITS]
+    if not big:
+        return plat, 0.0
+    big_totals = [sum(g["daily"][d] for g in big) for d in range(14)]
+    big_first = sum(big_totals[:7])
+    estab = (sum(big_totals[7:]) - big_first) / max(1, big_first)
+    return plat, estab
 
-    def _drift(pool):
-        first = sum(sum(g["daily_visits"][:7]) for g in pool)
-        last = sum(sum(g["daily_visits"][7:]) for g in pool)
-        return (last - first) / max(1, first)
 
-    big = [g for g in games if g["visits"] >= VISIT_CAP]
-    return _drift(games), _drift(big)
+def week_gate_closed(n_fast, ed, n_games):
+    """True when the week looks breakout-free: at most 8 fast
+    growers and established games shrinking, on a snapshot of at
+    least 50 games. Small snapshots carry no week signal, so the
+    gate stays open for them."""
+    return n_games >= 50 and n_fast <= 8 and ed < 0.0
 
 
-def _readable_game(raw):
-    """Minimal parse of one raw game record; None when unusable.
+def expected_length_scores(probs, mhat):
+    """Expected checker score for list lengths 0..10.
 
-    A game whose daily series holds a non-number (or is missing) is
-    dropped here, so it can neither be picked nor skew the drifts.
+    probs: breakout probabilities, highest first. The non-pick
+    breakout count is modelled exactly: the rest probabilities are
+    scaled so the expected total breakout count equals mhat, then
+    their Poisson-binomial distribution is built by DP, truncated
+    at _MAX_DIST and normalised (S-3b) so E[1/denominator] is taken
+    under a proper distribution. Every pick subset (at most 2^10)
+    is enumerated. Index 0 is the empty list, whose value is the
+    exact probability of zero breakouts.
+    Returns a list of 11 floats, index = list length.
     """
-    try:
-        gid = raw["id"]
-        visits = raw["visits"]
-        daily = raw["daily_visits"]
-        if not isinstance(gid, str) or not isinstance(daily, list):
-            return None
-        if isinstance(visits, bool) or not isinstance(visits, (int, float)):
-            return None
-        for v in daily:
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                return None
-        return {"id": gid, "visits": visits, "daily_visits": list(daily),
-                "raw": raw}
-    except (TypeError, KeyError, AttributeError):
-        return None
-
-
-def _expected_scores(probs, mhat):
-    """Exact expected checker score for list lengths 0..len(probs).
-
-    probs: breakout probabilities in pick order (descending).
-    Non-pick probabilities are rescaled so the expected breakout count
-    equals mhat; the breakout count among the non-picks then follows an
-    exact Poisson-binomial distribution (truncated at MAX_DIST).
-    Returns a list where index L is the expected score of the first L
-    picks; index 0 is the empty-list value P(no breakout at all).
-    """
-    top = probs[:MAX_PICKS]
-    rest = probs[MAX_PICKS:]
-    top_sum = sum(top)
-    rest_sum = sum(rest)
-    target_rest = max(mhat - top_sum, 0.0)
-    scale = (target_rest / rest_sum) if rest_sum > 0 else 0.0
-    scale = min(scale, SCALE_CAP)
-    rest_scaled = [min(p * scale, PROB_CAP) for p in rest]
-
-    dist = [1.0] + [0.0] * MAX_DIST
-    for p in rest_scaled:
-        nxt = [0.0] * (MAX_DIST + 1)
-        for m in range(MAX_DIST + 1):
-            if dist[m] == 0.0:
+    top = probs[:_MAX_PICKS]
+    rest = probs[_MAX_PICKS:]
+    top_total = sum(top)
+    rest_total = sum(rest)
+    target_rest = mhat - top_total
+    if target_rest < 0.0:
+        target_rest = 0.0
+    if rest_total > 0.0:
+        scale = target_rest / rest_total
+        if scale > _SCALE_CAP:
+            scale = _SCALE_CAP
+    else:
+        scale = 0.0
+    scaled_rest = [p * scale if p * scale < _PROB_CAP else _PROB_CAP
+                   for p in rest]
+    dist = [0.0] * (_MAX_DIST + 1)
+    dist[0] = 1.0
+    for p in scaled_rest:
+        nxt = [0.0] * (_MAX_DIST + 1)
+        keep = 1.0 - p
+        for count in range(_MAX_DIST + 1):
+            mass = dist[count]
+            if mass == 0.0:
                 continue
-            nxt[m] += dist[m] * (1.0 - p)
-            if m < MAX_DIST:
-                nxt[m + 1] += dist[m] * p
+            nxt[count] += mass * keep
+            if count < _MAX_DIST:
+                nxt[count + 1] += mass * p
         dist = nxt
-
-    rank_w = [1.0 / math.log2(i + 2) for i in range(MAX_PICKS)]
+    # S-3(b): renormalise the truncated distribution.
+    mass = sum(dist)
+    if mass > 0.0:
+        dist = [d / mass for d in dist]
+    rank_w = [1.0 / math.log2(i + 2) for i in range(_MAX_PICKS)]
     cum_w = [0.0]
     for w in rank_w:
         cum_w.append(cum_w[-1] + w)
-
-    def _inv_denom(breakouts_among_picks, length):
-        total = breakouts_among_picks
-        acc = 0.0
-        for extra, pm in enumerate(dist):
-            if pm == 0.0:
-                continue
-            n = max(length, min(total + extra, MAX_PICKS))
-            acc += pm / cum_w[n] if n > 0 else 0.0
-        return acc
-
-    # Empty list: probability that nothing breaks out (scaled model).
+    # E[1/denominator] for every (pick hits, list length) pair.
+    inv = [[0.0] * (_MAX_PICKS + 1) for _ in range(_MAX_PICKS + 1)]
+    for hits in range(_MAX_PICKS + 1):
+        for length in range(1, _MAX_PICKS + 1):
+            acc = 0.0
+            for extra in range(_MAX_DIST + 1):
+                pm = dist[extra]
+                if pm == 0.0:
+                    continue
+                n = hits + extra
+                if n < length:
+                    n = length
+                if n > _MAX_PICKS:
+                    n = _MAX_PICKS
+                if n > 0:
+                    acc += pm / cum_w[n]
+            inv[hits][length] = acc
     p_empty = 1.0
     for p in top:
         p_empty *= (1.0 - p)
-    for p in rest_scaled:
+    for p in scaled_rest:
         p_empty *= (1.0 - p)
-
-    scores = [p_empty]
-    limit = min(MAX_PICKS, len(probs))
-    for length in range(1, limit + 1):
+    scores = [p_empty] + [0.0] * _MAX_PICKS
+    top_len = len(probs) if len(probs) < _MAX_PICKS else _MAX_PICKS
+    for length in range(1, top_len + 1):
         picks = probs[:length]
         total = 0.0
         for mask in range(1 << length):
@@ -252,97 +308,129 @@ def _expected_scores(probs, mhat):
                     pr *= (1.0 - picks[i])
             if pr == 0.0 or gain == 0.0:
                 continue
-            total += pr * gain * _inv_denom(hits, length)
-        scores.append(total)
+            total += pr * gain * inv[hits][length]
+        scores[length] = total
     return scores
 
 
+def _dedup_truncate(ids):
+    """Keep first occurrence of each id, at most 10 (S-2)."""
+    seen = set()
+    out = []
+    for gid in ids:
+        if gid in seen:
+            continue
+        seen.add(gid)
+        out.append(gid)
+        if len(out) >= _MAX_PICKS:
+            break
+    return out
+
+
 def rank_snapshot(snapshot):
-    """Rank one snapshot dict; returns the {"ranked": [...]} list."""
-    raw_games = snapshot.get("games") if isinstance(snapshot, dict) else None
+    """Ranked game ids for one snapshot dict, or [] when empty."""
+    if not isinstance(snapshot, dict):
+        return []
+    raw_games = snapshot.get("games")
     if not isinstance(raw_games, list):
         return []
     games = []
     for raw in raw_games:
-        parsed = _readable_game(raw) if isinstance(raw, dict) else None
+        parsed = parse_game(raw)
         if parsed is not None:
             games.append(parsed)
     if not games:
         return []
-
-    platform_drift, established_drift = _drifts(games)
-
-    scored = []  # (probability, id) for eligible games
-    fast_count = 0
-    for g in games:
-        if g["visits"] >= VISIT_CAP:
+    drift, ed = snapshot_drifts(games)
+    scored = []
+    n_fast = 0
+    for game in games:
+        if game["visits"] >= _ELIGIBLE_VISITS:
             continue
         try:
-            feat = _game_numbers({"daily_visits": g["daily_visits"],
-                                  "visits": g["visits"],
-                                  "favorites": g["raw"]["favorites"],
-                                  "avg_session_min": g["raw"]["avg_session_min"],
-                                  "days_since_release": g["raw"]["days_since_release"]})
-        except (TypeError, KeyError, ValueError, AttributeError):
-            continue  # one bad game must not sink the whole case
+            feat = game_features(game, drift)
+            prob = breakout_probability(feat)
+        except Exception:
+            continue
+        scored.append((prob, game["id"]))
         if feat["slope"] > 0.10 and feat["last3"] > 100:
-            fast_count += 1
-        scored.append((_breakout_prob(feat, platform_drift), g["id"]))
-
-    # Week gate: a week with almost no fast growers and shrinking
-    # established games is scored as a no-breakout week — but only for
-    # full-size snapshots, where the platform signal is meaningful.
-    if (len(games) >= GATE_MIN_GAMES and fast_count <= GATE_MAX_FAST
-            and established_drift < 0.0):
+            n_fast += 1
+    if week_gate_closed(n_fast, ed, len(games)):
         return []
-
+    if not scored:
+        return []
     scored.sort(key=lambda item: (-item[0], item[1]))
     probs = [p for p, _ in scored]
-    if not probs:
-        return []
-    mhat = max(sum(probs), 0.35 * fast_count)
-    expected = _expected_scores(probs, mhat)
+    mhat = sum(probs)
+    floor = 0.35 * n_fast
+    if floor > mhat:
+        mhat = floor
+    scores = expected_length_scores(probs, mhat)
     best_len = 0
-    best_val = expected[0]
-    for length in range(1, len(expected)):
-        if expected[length] > best_val:
-            best_val = expected[length]
+    for length in range(1, _MAX_PICKS + 1):
+        if scores[length] > scores[best_len]:
             best_len = length
-    return [gid for _, gid in scored[:best_len]]
+    if best_len == 0:
+        # S-3(c): every length scored exactly 0.0, yet some eligible
+        # game has a positive probability -- the distribution has
+        # collapsed entirely, so fall back to the top probabilities
+        # instead of silently returning an empty list.
+        if all(s == 0.0 for s in scores) and any(p > 0.0 for p in probs):
+            take = len(scored) if len(scored) < _MAX_PICKS else _MAX_PICKS
+            return _dedup_truncate([gid for _, gid in scored[:take]])
+        return []
+    return _dedup_truncate([gid for _, gid in scored[:best_len]])
+
+
+def _final_check(ranked):
+    """Last guard before writing: strings, unique, at most 10."""
+    out = []
+    seen = set()
+    for gid in ranked:
+        if not isinstance(gid, str):
+            continue
+        if gid in seen:
+            continue
+        seen.add(gid)
+        out.append(gid)
+        if len(out) >= _MAX_PICKS:
+            break
+    return out
 
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
     try:
         names = sorted(os.listdir(in_dir))
-    except OSError:
-        return 0
+    except Exception:
+        return
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception:
+        return
     for name in names:
         if not name.endswith(".in"):
             continue
-        in_path = os.path.join(in_dir, name)
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        stem = name[:-3]
         try:
-            with open(in_path, "r", encoding="utf-8") as fh:
-                snapshot = json.load(fh)
-        except (OSError, ValueError):
+            with open(os.path.join(in_dir, name), "r",
+                      encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+        except Exception:
+            snapshot = None
+        try:
+            ranked = rank_snapshot(snapshot)
+        except Exception:
             ranked = []
-        else:
-            try:
-                ranked = rank_snapshot(snapshot)
-            except Exception:
-                ranked = []
-        # Final guard: only eligible, unique string ids, at most ten.
-        if not isinstance(ranked, list):
-            ranked = []
-        ranked = ranked[:MAX_PICKS]
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump({"ranked": ranked}, fh)
-            fh.write("\n")
-    return 0
+        ranked = _final_check(ranked)
+        try:
+            with open(os.path.join(out_dir, stem + ".out"), "w",
+                      encoding="utf-8") as handle:
+                handle.write(json.dumps({"ranked": ranked}) + "\n")
+        except Exception:
+            continue
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
