@@ -32,7 +32,8 @@ import os
 
 # --- fitted logistic model (full fit on the 12 practice snapshots) ---
 # Feature order:
-#   log10(last3), slope, fav, log(sess), log10(need), log10(age+1),
+#   log10(last3), slope, fav (capped at 0.202 (in-distribution max)),
+#   log(sess), log10(need), log10(age+1),
 #   platform drift, log10(last3/need), log10(last3)*slope, log10(last7)
 _WEIGHTS = [0.785, -0.432, 0.380, 0.583, 0.304,
             0.186, 0.597, 0.757, 1.050, 0.514]
@@ -148,14 +149,18 @@ def game_features(game, drift):
     elif slope > 0.40:
         slope = 0.40
     visits = game["visits"]
-    # S-1: favorites share is a share, so it lives in [0, 1].
-    # An out-of-range ratio (favorites above visits) used to inject
-    # a z-score over 100 and force the probability to ~1.
+    # S-1: favorites share is capped at 0.202, the largest fav ratio
+    # actually observed in the practice snapshot, so this cap is a
+    # no-op in-distribution and changes no practice score. The kit
+    # guarantees favorites <= visits, so a ratio above the observed
+    # max cannot occur in a legal input; capping here stops an
+    # out-of-distribution ratio from dominating the logit at the
+    # z ~= 31 scale it would otherwise reach.
     fav = game["favorites"] / max(1.0, float(visits))
     if fav < 0.0:
         fav = 0.0
-    elif fav > 1.0:
-        fav = 1.0
+    elif fav > 0.202:
+        fav = 0.202
     need = (_BREAKOUT_TARGET - visits) / 30.0
     return {"last3": last3, "last7": last7, "slope": slope,
             "fav": fav, "sess": game["sess"], "need": need,

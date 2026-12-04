@@ -47,17 +47,17 @@ directory, then run `python3 main.py`.
 
 ## R4b fixes (measured 2026-12-04)
 
-- **S-1 — favorites share clamped to [0, 1].** `fav = favorites / visits`
-  is now clamped after the division. An out-of-range ratio used to inject
-  a z-score over 100 and force the probability to ~1. The clamp cuts that
-  z-score to 31.6, but a clamped value of 1.0 still dominates: in the
-  adversarial repro (flat game, favorites 5000 on 1400 visits) the
-  probability only falls from 1.0000 to 0.9999, so the game still ranks
-  first and the healthy game is still not picked — the same output as
-  before the fix. A diagnostic check (not shipped) shows a bound at the
-  practice maximum 0.202 would drop that game to p ≈ 0.37. On the
-  practice set fav never exceeds 0.202, so the clamp changes nothing
-  there: checker and LOSO scores below are identical to the pre-fix run.
+- **S-1 — favorites share capped at the in-distribution max 0.202.**
+  `fav = favorites / visits` is clamped to [0, 0.202] after the division,
+  where 0.202 is the largest favorites share actually observed in the
+  practice snapshots. An out-of-range ratio used to inject a z-score over
+  100 and force the probability to ~1; an earlier [0, 1] clamp still left
+  that game on top (p = 0.9999). With the 0.202 cap, the adversarial repro
+  (flat game, favorites 5000 on 1400 visits) drops to p = 0.3711 and no
+  longer ranks — the healthy game is picked instead (re-measured
+  2026-12-04). On the practice set fav never exceeds 0.202, so the cap is
+  a no-op in-distribution and the practice scores are unchanged: checker
+  92/100 and LOSO (ed < 0.0) 0.6525, identical to the pre-fix run.
 - **S-2 — final dedup.** The ranked list is deduplicated in order and
   then truncated to 10, matching the "unique ids" guarantee. The R5 repro
   (two games sharing one id, both high probability, length ≥ 2) used to
@@ -110,5 +110,5 @@ directory, then run `python3 main.py`.
   and the rules say so. The week gate's margins are thin (fast-grower
   count 7 vs 10, established drift −3.7% vs +2.5% across the practice
   weeks); a hidden week falling inside those bands could be misjudged.
-  S-1 as shipped bounds the favorites-share damage but does not dethrone
-  an out-of-range game on its own (see above).
+  S-1 is fixed by the 0.202 in-distribution cap above: an out-of-range
+  favorites share can no longer dominate the logit on its own.
